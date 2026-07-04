@@ -22,7 +22,7 @@ import requests as http_requests
 from pymongo import MongoClient, ReturnDocument
 
 # ─── Credentials ──────────────────────────────────────────────────────────────
-BOT_TOKEN      = "8299118285:AAGBI3snIml2zYlNiN7Mw91IJrRrh3oK2To"
+BOT_TOKEN      = "8901287688:AAFMva8manJFDQg8tglJtM5GPUd-6fceb7o"
 ADMIN_CHAT_ID  = 7972440762          # Only this ID can use /admin
 PAYMENT_HANDLE = "@RAVIBHAI0P"       # Payment contact
 
