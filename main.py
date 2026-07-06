@@ -382,11 +382,18 @@ def _sync_auto_retrieve_otp(mobile: str, name: str, max_retries: int = 10) -> di
                     "captcha":     captcha_text,
                 }
 
-            last_err = resp_data.get("message") or result.get("errorCode") or str(result)[:120]
+            last_err = _error_msg(result) or str(result)[:300]
             logger.warning(f"[AUTO-EID] Attempt {attempt+1} fail: {last_err}")
 
         except Exception as e:
-            last_err = str(e)
+            if hasattr(e, "response") and e.response is not None:
+                try:
+                    res_json = e.response.json()
+                    last_err = _error_msg(res_json) or str(res_json)[:300]
+                except Exception:
+                    last_err = f"{e.response.status_code}: {e.response.text[:200]}"
+            else:
+                last_err = str(e)
             logger.error(f"[AUTO-EID] Attempt {attempt+1} exception: {e}")
 
     return {"success": False, "error": last_err}
@@ -463,15 +470,17 @@ def _send_pdf(pdf_b64: str, eid: str, cust_name: str = "") -> BytesIO:
 #  CONVERSATION STATES
 # ══════════════════════════════════════════════════════════════════════════════
 
-DL_ASK_EID     = 0
-DL_ASK_OTP     = 1
-MOB_ASK_MOBILE = 2
-MOB_ASK_OTP1   = 3
-MOB_ASK_OTP2   = 4
-MENU           = 5
-ADMIN_MENU     = 6
-UID_ASK_UID    = 7   # Enter 12-digit Aadhaar number → auto captcha + OTP → wait for OTP
-UID_ASK_OTP    = 8   # Enter OTP → download full PDF
+DL_ASK_EID          = 0
+DL_ASK_OTP          = 1
+MOB_ASK_MOBILE      = 2
+MOB_ASK_OTP1        = 3
+MOB_ASK_OTP2        = 4
+MENU                = 5
+ADMIN_MENU          = 6
+UID_ASK_UID         = 7   # Enter 12-digit Aadhaar number → auto captcha + OTP → wait for OTP
+UID_ASK_OTP         = 8   # Enter OTP → download full PDF
+MOB_ASK_NAME_CHOICE = 9
+MOB_ASK_NAME_INPUT  = 10
 
 sessions: dict = {}
 
@@ -780,6 +789,7 @@ async def dl_got_otp(update, context) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def mob_got_mobile(update, context) -> int:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.ext import ConversationHandler
 
     chat_id = update.effective_chat.id
@@ -794,17 +804,86 @@ async def mob_got_mobile(update, context) -> int:
 
     sessions[chat_id]["mobile"] = mobile
 
-    msg = await update.message.reply_text(
-        "✅ Mobile number saved.\n\n⏳ Processing... Please wait.",
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✍️ Enter Name", callback_data="MOB_CHOICE_NAME")],
+        [InlineKeyboardButton("🤖 Detect Automatic", callback_data="MOB_CHOICE_AUTO")],
+    ])
+
+    await update.message.reply_text(
+        "❓ *Do you know the name linked with this mobile number?*\n\n"
+        "Choose an option below:",
+        reply_markup=kb,
         parse_mode="Markdown",
     )
+    return MOB_ASK_NAME_CHOICE
+
+
+async def mob_name_choice_callback(update, context) -> int:
+    from telegram.ext import ConversationHandler
+
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    session = sessions.get(chat_id, {})
+
+    if query.data == "MOB_CHOICE_NAME":
+        await query.edit_message_text(
+            "✍️ *Please enter the Name:*",
+            parse_mode="Markdown",
+        )
+        return MOB_ASK_NAME_INPUT
+
+    elif query.data == "MOB_CHOICE_AUTO":
+        session["name"] = "MR"
+        sessions[chat_id] = session
+        return await start_otp_retrieval(query, chat_id, "MR")
+
+    return ConversationHandler.END
+
+
+async def mob_got_name_input(update, context) -> int:
+    from telegram.ext import ConversationHandler
+
+    chat_id = update.effective_chat.id
+    name = update.message.text.strip()
+
+    if not name:
+        await update.message.reply_text(
+            "❌ Name cannot be empty. Please enter a valid name:",
+            parse_mode="Markdown",
+        )
+        return MOB_ASK_NAME_INPUT
+
+    sessions[chat_id]["name"] = name
+    return await start_otp_retrieval(update.message, chat_id, name)
+
+
+async def start_otp_retrieval(query_or_message, chat_id: int, name: str) -> int:
+    from telegram.ext import ConversationHandler
+
+    is_query = hasattr(query_or_message, "edit_message_text")
+
+    if is_query:
+        msg = await query_or_message.edit_message_text(
+            f"⏳ Processing with name *{name}*... Please wait.",
+            parse_mode="Markdown",
+        )
+    else:
+        msg = await query_or_message.reply_text(
+            f"⏳ Processing with name *{name}*... Please wait.",
+            parse_mode="Markdown",
+        )
+
+    session = sessions.get(chat_id, {})
+    mobile  = session.get("mobile", "")
 
     try:
-        res = await asyncio.to_thread(_sync_auto_retrieve_otp, mobile, "MR")
+        res = await asyncio.to_thread(_sync_auto_retrieve_otp, mobile, name)
 
         if not res["success"]:
+            err_msg = res.get("error", "Unknown error")
             await msg.edit_text(
-                f"❌ {_safe_server_error(res['error'])}",
+                f"❌ *Server/Request Error:*\n`{err_msg}`",
                 parse_mode="Markdown",
             )
             return ConversationHandler.END
@@ -815,7 +894,7 @@ async def mob_got_mobile(update, context) -> int:
         sessions[chat_id]["captcha1"]     = res.get("captcha", "")
 
         await msg.edit_text(
-            f"✅ *OTP sent to* `{mobile}`*!*\n\n"
+            f"✅ *OTP sent to* `{mobile}` *with name* `{name}`*!*\n\n"
             "Enter the *6-digit OTP* below 👇",
             parse_mode="Markdown",
         )
@@ -840,6 +919,7 @@ async def mob_got_otp1(update, context) -> int:
     mobile  = session.get("mobile", "")
     otp_txn = session.get("otp_txn1", "")
     txn     = session.get("txn1", str(uuid.uuid4()))
+    name    = session.get("name", "MR")
 
     msg = await update.message.reply_text("⏳ Verifying... Please wait.")
 
@@ -849,7 +929,7 @@ async def mob_got_otp1(update, context) -> int:
 
         result = await asyncio.to_thread(
             api_retrieve_eid,
-            mobile, "MR", captcha_txn, captcha, txn,
+            mobile, name, captcha_txn, captcha, txn,
             otp_text, otp_txn,
         )
         logger.info(f"[MOB-OTP1] Full response: {result}")
@@ -1278,61 +1358,72 @@ async def run_bot():
 
     # ── Main conversation ────────────────────────────────────────────────────
     main_conv = ConversationHandler(
-        entry_points=[CommandHandler("start", cmd_start)],
+        entry_points=[CommandHandler("start", cmd_start, block=False)],
         states={
             MENU: [
                 CallbackQueryHandler(
                     got_menu,
-                    pattern="^(OPT_MOBILE|OPT_DOWNLOAD|OPT_UID|OPT_ADD_CREDIT|OPT_ACCOUNT|OPT_BACK)$"
+                    pattern="^(OPT_MOBILE|OPT_DOWNLOAD|OPT_UID|OPT_ADD_CREDIT|OPT_ACCOUNT|OPT_BACK)$",
+                    block=False
                 ),
             ],
             DL_ASK_EID: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, dl_got_eid),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, dl_got_eid, block=False),
             ],
             DL_ASK_OTP: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, dl_got_otp),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, dl_got_otp, block=False),
             ],
             MOB_ASK_MOBILE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_mobile),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_mobile, block=False),
+            ],
+            MOB_ASK_NAME_CHOICE: [
+                CallbackQueryHandler(
+                    mob_name_choice_callback,
+                    pattern="^(MOB_CHOICE_NAME|MOB_CHOICE_AUTO)$",
+                    block=False
+                ),
+            ],
+            MOB_ASK_NAME_INPUT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_name_input, block=False),
             ],
             MOB_ASK_OTP1: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_otp1),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_otp1, block=False),
             ],
             MOB_ASK_OTP2: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_otp2),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, mob_got_otp2, block=False),
             ],
             UID_ASK_UID: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, uid_got_uid),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, uid_got_uid, block=False),
             ],
             UID_ASK_OTP: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, uid_got_otp),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, uid_got_otp, block=False),
             ],
         },
-        fallbacks=[CommandHandler("cancel", cmd_cancel)],
+        fallbacks=[CommandHandler("cancel", cmd_cancel, block=False)],
         allow_reentry=True,
     )
 
     # ── Admin conversation ───────────────────────────────────────────────────
     admin_conv = ConversationHandler(
-        entry_points=[CommandHandler("admin", cmd_admin)],
+        entry_points=[CommandHandler("admin", cmd_admin, block=False)],
         states={
             ADMIN_MENU: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_got_command),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_got_command, block=False),
             ],
         },
-        fallbacks=[CommandHandler("cancel", cmd_cancel)],
+        fallbacks=[CommandHandler("cancel", cmd_cancel, block=False)],
         allow_reentry=True,
     )
 
     ptb.add_handler(main_conv)
     ptb.add_handler(admin_conv)
-    ptb.add_handler(CommandHandler("cancel", cmd_cancel))
+    ptb.add_handler(CommandHandler("cancel", cmd_cancel, block=False))
 
     await ptb.initialize()
     await ptb.start()
     await ptb.updater.start_polling(allowed_updates=["message", "callback_query"])
 
-    print("✅ Aadhaar Seva Bot is running — send /start on Telegram")
+    print("[INFO] Aadhaar Seva Bot is running - send /start on Telegram")
     print(f"   Admin Chat ID: {ADMIN_CHAT_ID}\n")
 
     try:
